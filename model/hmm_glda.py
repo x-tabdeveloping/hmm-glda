@@ -15,7 +15,7 @@ from turftopic.spans.base import SpanExtractor
 from turftopic.utils import safe_binarize
 from turftopic.vectorizers.default import default_vectorizer
 
-from ._hmm_glda import collapsed_gibbs_sampler
+from .collapsed_gibbs import collapsed_gibbs_sampler
 
 FEATURE_IMPORTANCE_METHODS = {
     "soft-c-tf-idf": soft_ctf_idf,
