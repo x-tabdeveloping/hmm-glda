@@ -27,11 +27,14 @@ def forward(
     initial_distribution,
     transition_matrix,
     log_likelihoods,
+    i_span,
+    n_spans,
 ):
     num_timesteps, num_states = log_likelihoods.shape
 
-    def _step(carry, t):
+    def _step(carry, val):
         """Filtering step."""
+        t, i, _len = val
         log_normalizer, predicted_probs = carry
 
         A = transition_matrix
@@ -41,11 +44,22 @@ def forward(
         log_normalizer += log_norm
         predicted_probs_next = _predict(filtered_probs, A)
 
-        return (log_normalizer, predicted_probs_next), (filtered_probs, predicted_probs)
+        # resetting carry when a new document is about to start
+        carry = jax.lax.cond(
+            i == (_len - 1),
+            lambda: (0.0, initial_distribution),
+            lambda: (
+                log_normalizer,
+                predicted_probs_next,
+            ),
+        )
+
+        return carry, (filtered_probs, predicted_probs)
 
     carry = (0.0, initial_distribution)
+    vals = (jnp.arange(num_timesteps), i_span, n_spans)
     (log_normalizer, _), (filtered_probs, predicted_probs) = jax.lax.scan(
-        _step, carry, jnp.arange(num_timesteps)
+        _step, carry, vals
     )
     return log_normalizer, filtered_probs, predicted_probs
 
@@ -53,12 +67,15 @@ def forward(
 def backward(
     transition_matrix,
     log_likelihoods,
+    i_span,
+    n_spans,
 ):
     """Run the filter backwards in time. This is the second step of the forward-backward algorithm."""
     num_timesteps, num_states = log_likelihoods.shape
 
-    def _step(carry, t):
+    def _step(carry, val):
         """Backward filtering step."""
+        t, i, _len = val
         log_normalizer, backward_pred_probs = carry
         A = transition_matrix
         ll = log_likelihoods[t]
@@ -69,10 +86,19 @@ def backward(
         log_normalizer += log_norm
         # Predict the next state (going backward in time).
         next_backward_pred_probs = _predict(backward_filt_probs, A.T)
-        return (log_normalizer, next_backward_pred_probs), backward_pred_probs
+        carry = jax.lax.cond(
+            i == 0,
+            lambda: (0.0, jnp.ones(num_states)),
+            lambda: (
+                log_normalizer,
+                next_backward_pred_probs,
+            ),
+        )
+        return carry, backward_pred_probs
 
+    vals = (jnp.arange(num_timesteps), i_span, n_spans)
     (log_normalizer, _), backward_pred_probs = jax.lax.scan(
-        _step, (0.0, jnp.ones(num_states)), jnp.arange(num_timesteps), reverse=True
+        _step, (0.0, jnp.ones(num_states)), vals, reverse=True
     )
     return log_normalizer, backward_pred_probs
 
@@ -81,21 +107,18 @@ def forward_backward_algorithm(
     initial_distribution,
     transition_matrix,
     log_likelihoods,
-    compute_trans_probs: bool = True,
+    i_span,
+    n_spans,
 ):
     r"""Computed the smoothed state probabilities using the two-filter
     smoother, a.k.a. the **forward-backward algorithm**.
-
-    Transition matrix may be either 2D (if transition probabilities are fixed) or 3D
-    if the transition probabilities vary over time. Alternatively, the transition
-    matrix may be specified via `transition_fn`, which takes in a time index $t$ and
-    returns a transition matrix.
     """
     log_normalizer, filtered_probs, predicted_probs = forward(
-        initial_distribution, transition_matrix, log_likelihoods
+        initial_distribution, transition_matrix, log_likelihoods, i_span, n_spans
     )
-    log_normalizer, backward_pred_probs = filtered_probs, predicted_probs
-    _, backward_pred_probs = backward(transition_matrix, log_normalizer)
+    _, backward_pred_probs = backward(
+        transition_matrix, filtered_probs, i_span, n_spans
+    )
     # Compute smoothed probabilities
     smoothed_probs = filtered_probs * backward_pred_probs
     norm = smoothed_probs.sum(axis=1, keepdims=True)
