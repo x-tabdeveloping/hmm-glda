@@ -1,27 +1,18 @@
 """JAX implementation for the collapsed Gibbs sampler. Heavily insipired by the Gaussian-LDA paper."""
 
-import random
 from functools import partial
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.lax import lgamma
-from sklearn.cluster import KMeans
 from tqdm import trange
 from turftopic.late import flatten_repr, unflatten_repr
 
+from .initialization import init_kmeans, init_random
 from .jax_choldate import chol_rank1
+from .utils import flatten_repr, unflatten_repr
 
 EPS = jnp.finfo("float32").eps
-
-
-def n_transitions(z, n_topics):
-    z = jnp.array(z, dtype="int32")
-    n_trans = jnp.zeros((n_topics, n_topics))
-    z_from, z_to = z[:-1], z[1:]
-    n_trans = n_trans.at[z_from, z_to].add(1)
-    return n_trans
 
 
 @jax.jit
@@ -62,78 +53,6 @@ def log_comp_posterior_predictive(x, params):
     return jax.vmap(partial(multivariate_t_logpdf, x=x))(
         nu=params["nu_k"], mu=params["mu_k"], cov_chol=params["cov_chol"]
     )
-
-
-def init_from_z(X: list[jax.Array], Z: list[jax.Array], n_topics, prior):
-    Z = [jnp.array(z, dtype="int32") for z in Z]
-    lam_0 = prior["lam_0"]
-    nu_0 = prior["nu_0"]
-    cov_0 = prior["cov_0"]
-    mu_0 = prior["mu_0"]
-    n_trans = jnp.stack([n_transitions(z, n_topics) for z in Z]).sum(axis=0)
-    n0 = jnp.zeros(n_topics)
-    flat_X, lengths = flatten_repr(X)
-    flat_Z, lengths = flatten_repr(Z)
-    flat_X = jnp.array(flat_X)
-    flat_Z = jnp.array(flat_Z, dtype="int32")
-    S_k = jnp.zeros((n_topics, flat_X.shape[1]))
-    for x, z in zip(X, Z):
-        if len(z):
-            n0 = n0.at[z[0]].add(1)
-        for _x, _z in zip(x, z):
-            S_k = S_k.at[_z, :].add(_x)
-    N_k = jax.nn.one_hot(flat_Z, n_topics).sum(axis=0)
-    cov_chol = []
-    lam_k = []
-    nu_k = []
-    mu_k = []
-    for i_topic in range(n_topics):
-        lam = lam_0 + N_k[i_topic]
-        nu = nu_0 + N_k[i_topic]
-        X_topic = flat_X[flat_Z == i_topic]
-        sample_mean = jnp.mean(X_topic, axis=0)
-        mu = (lam_0 * mu_0 + N_k[i_topic] * sample_mean) / lam
-        scaled_cov = jnp.cov(X_topic, rowvar=False, ddof=0) * N_k[i_topic]
-        cov = (
-            cov_0
-            + scaled_cov
-            + lam_0 * N_k[i_topic] / lam * jnp.outer(sample_mean - mu, sample_mean - mu)
-        )
-        cov_chol.append(jnp.linalg.cholesky(cov))
-        lam_k.append(lam)
-        mu_k.append(mu)
-        nu_k.append(nu)
-    return (
-        dict(
-            mu_k=jnp.stack(mu_k),
-            cov_chol=jnp.stack(cov_chol),
-            nu_k=jnp.array(nu_k),
-            lam_k=jnp.array(lam_k),
-            N_k=N_k,
-            S_k=S_k,
-            n_trans=n_trans,
-            n0=n0,
-        ),
-        Z,
-    )
-
-
-def init_kmeans(X: list[jax.Array], n_topics, prior, random_state=None):
-    flat_X, lengths = flatten_repr(X)
-    kmeans = KMeans(n_topics, random_state=random_state).fit(flat_X)
-    flat_Z = jnp.array(kmeans.labels_)
-    Z = unflatten_repr(flat_Z, lengths)
-    return init_from_z(X, Z, n_topics, prior)
-
-
-def init_random(X: list[jax.Array], n_topics, prior, random_state=None):
-    flat_X, lengths = flatten_repr(X)
-    if random_state is None:
-        key = jax.random.key(random.randint(0, 10_000))
-    else:
-        key = jax.random.key(random_state)
-    flat_Z = jax.random.categorical(key, jnp.ones(n_topics), shape=(flat_X.shape[0],))
-    return init_from_z(X, unflatten_repr(flat_Z, lengths), n_topics, prior)
 
 
 def _recompute_cov_chol(i_topic, z, x, prior, lam, N_k):
@@ -263,11 +182,11 @@ def collapsed_gibbs_sampler(X, n_topics, prior, n_iter, init_method, seed):
     else:
         params, Z = init_random(X, n_topics, prior, random_state)
     x, lengths = flatten_repr(X)
-    lengths = jnp.array(lengths)
     n_spans = jnp.repeat(lengths, lengths)
-    i_span = jnp.concatenate([jnp.arange(z.shape[0]) for z in Z])
-    z, _ = flatten_repr(Z)
+    z, lengths = flatten_repr(Z)
+    lengths = jnp.array(lengths)
     z = jnp.array(z)
+    i_span = jnp.concatenate([jnp.arange(z.shape[0]) for z in Z])
     params = {key: jnp.array(val) for key, val in params.items()}
     x = jnp.array(x)
 
