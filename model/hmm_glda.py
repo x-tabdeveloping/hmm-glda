@@ -4,6 +4,7 @@ import random
 from functools import partial
 from typing import Literal, Optional, Union
 
+import jax
 import numpy as np
 from rich.console import Console
 from sklearn.feature_extraction.text import CountVectorizer
@@ -15,7 +16,15 @@ from turftopic.spans.base import SpanExtractor
 from turftopic.utils import safe_binarize
 from turftopic.vectorizers.default import default_vectorizer
 
-from .collapsed_gibbs import collapsed_gibbs_sampler
+from .blocked_gibbs import blocked_gibbs_sampler
+from .collapsed_gibbs import (collapsed_gibbs_sampler,
+                              log_comp_posterior_predictive)
+
+
+def component_loglikelihood(x, params):
+    ll = np.array(jax.vmap(partial(log_comp_posterior_predictive, params=params))(x))
+    return ll.T / ll.sum(axis=1)
+
 
 FEATURE_IMPORTANCE_METHODS = {
     "soft-c-tf-idf": soft_ctf_idf,
@@ -23,6 +32,7 @@ FEATURE_IMPORTANCE_METHODS = {
     "fighting-words": fighting_words,
     "npmi": partial(npmi, smoothing=2),
     "lexical-semantic": partial(combined_lexical_semantic, smoothing=2),
+    "component-loglikelihood": component_loglikelihood,
 }
 FeatureImportance = Literal[
     "soft-c-tf-idf",
@@ -30,6 +40,7 @@ FeatureImportance = Literal[
     "npmi",
     "fighting-words",
     "lexical-semantic",
+    "component-loglikelihood",
 ]
 
 
@@ -71,7 +82,7 @@ class HMM_GLDA(LateModel):
         If None, multi-vector topic proportions are returned in a ragged array.
         If Callable, multiple vectors are averaged with the callable in each document.
         You could for example take the mean by specifying `pooling=np.nanmean`.
-    feature_importance: FeatureImportance, default 'npmi'
+    feature_importance: FeatureImportance, default 'component-loglikelihood'
         Feature importance method to use.
     trf_kwargs: dict, default None
         Keyword arguments to apply when loading the Encoder model.
@@ -88,6 +99,9 @@ class HMM_GLDA(LateModel):
         kappa=0.1,
         cov_scale=0.1,
         init_method: Literal["random", "kmeans"] = "kmeans",
+        inference_algorithm: Literal[
+            "collapsed_gibbs", "blocked_gibbs"
+        ] = "collapsed_gibbs",
         vectorizer: Optional[CountVectorizer] = None,
         random_state: Optional[int] = None,
         n_iter: int = 25,
@@ -96,7 +110,7 @@ class HMM_GLDA(LateModel):
         window_size: Optional[int] = None,
         step_size: Optional[int] = None,
         pooling=None,
-        feature_importance: FeatureImportance = "npmi",
+        feature_importance: FeatureImportance = "component-loglikelihood",
         trf_kwargs=None,
         encode_kwargs=None,
     ):
@@ -113,6 +127,7 @@ class HMM_GLDA(LateModel):
         self.span_extractor = span_extractor
         self.include_edge_tokens = include_edge_tokens
         self.n_iter = n_iter
+        self.inference_algorithm = inference_algorithm
         self.step_size = step_size
         self.pooling = pooling
         self.load_encoder()
@@ -145,7 +160,7 @@ class HMM_GLDA(LateModel):
         doc_term_matrix = (
             doc_term_matrix if doc_term_matrix is not None else self.doc_term_matrix
         )
-        if feature_importance != "lexical-semantic":
+        if feature_importance not in ["lexical-semantic", "component-loglikelihood"]:
             self.components_ = imp_fn(doc_topic_matrix, doc_term_matrix)
             return self.components_
         vocab = self.get_vocab()
@@ -153,6 +168,10 @@ class HMM_GLDA(LateModel):
             self.vocab_embeddings.shape[0] != vocab.shape[0]
         ):
             self.vocab_embeddings = self.encode_vocabulary_items(vocab)
+        if feature_importance == "component-loglikelihood":
+            imp_fn = lambda doc_topic_matrix, doc_term_matrix, topic_embeddings, vocab_embeddings: component_loglikelihood(
+                vocab_embeddings, self.params_
+            )
         self.components_ = imp_fn(
             doc_topic_matrix,
             doc_term_matrix,
@@ -189,20 +208,38 @@ class HMM_GLDA(LateModel):
                 raw_documents, offsets=offsets, train_vectorizer=True
             )
             console.log("Term extraction done.")
-            status.update("Fitting model using the collapsed Gibbs sampler.")
+            status.update(
+                "Fitting model using the {} Gibbs sampler.".format(
+                    self.inference_algorithm.removesuffix("_gibbs")
+                )
+            )
             seed = (
                 self.random_state
                 if self.random_state is not None
                 else random.randint(0, 10_000)
             )
-            params, z = collapsed_gibbs_sampler(
-                self.embeddings,
-                self.n_components,
-                self.prior_,
-                self.n_iter,
-                self.init_method,
-                seed,
-            )
+            if self.inference_algorithm == "collapsed_gibbs":
+                params, z, self.history_ = collapsed_gibbs_sampler(
+                    self.embeddings,
+                    self.n_components,
+                    self.prior_,
+                    self.n_iter,
+                    self.init_method,
+                    seed,
+                )
+            elif self.inference_algorithm == "blocked_gibbs":
+                params, z, self.history_ = blocked_gibbs_sampler(
+                    self.embeddings,
+                    self.n_components,
+                    self.prior_,
+                    self.n_iter,
+                    self.init_method,
+                    seed,
+                )
+            else:
+                raise ValueError(
+                    "inference_algorithm has to be collapsed_gibbs or blocked_gibbs"
+                )
             self.z_ = np.array(z)
             self.params_ = {key: np.array(val) for key, val in params.items()}
             self.labels_ = [np.array(a) for a in self.unflatten_repr(z, lengths)]

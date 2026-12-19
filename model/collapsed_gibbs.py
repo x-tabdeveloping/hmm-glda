@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 from jax.lax import lgamma
 from tqdm import trange
-from turftopic.late import flatten_repr, unflatten_repr
 
 from .initialization import init_kmeans, init_random
 from .jax_choldate import chol_rank1
@@ -46,6 +45,20 @@ def multivariate_t_logpdf(x, nu, mu, cov_chol):
         - (df + p) / 2 * jnp.log1p(jnp.sum(L_inv_b**2) / df)
     )
     return jnp.sum(log_prob)
+
+
+def model_loglikelihood(x, z, params):
+
+    def _inner(carry, val):
+        _x, _z = val
+        ll = carry + multivariate_t_logpdf(
+            _x, params["nu_k"][_z], params["mu_k"][_z], params["cov_chol"][_z]
+        )
+        return ll, ll
+
+    ll, _ = jax.lax.scan(_inner, 0, (x, z))
+
+    return ll
 
 
 def log_comp_posterior_predictive(x, params):
@@ -203,6 +216,17 @@ def collapsed_gibbs_sampler(X, n_topics, prior, n_iter, init_method, seed):
         key, params, z = jax.lax.fori_loop(0, x.shape[0], _loop_body, init_val=val)
         return key, params, z
 
-    for i_iter in trange(n_iter, desc="Running Gibbs sampler iterations."):
-        key, params, z = jax.block_until_ready(_one_iter(i_iter, (key, params, z)))
-    return params, z
+    history = []
+    pbar = trange(n_iter)
+    for i_iter in pbar:
+        old_z = jnp.copy(z)
+        with jax.profiler.trace("./tmp/profile-data"):
+            key, params, z = jax.block_until_ready(_one_iter(i_iter, (key, params, z)))
+        n_change = jnp.sum(old_z != z)
+        if n_change == 0:
+            print(f"Sampler converged after {i_iter} iterations, stopping.")
+            break
+        loglik = float(jnp.sum(model_loglikelihood(x, z, params)))
+        pbar.set_description(f"Loglikelihood: {loglik:.2f}, Label changes: {n_change}")
+        history.append(loglik)
+    return params, z, history

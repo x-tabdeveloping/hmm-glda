@@ -28,7 +28,6 @@ def init_from_z(X: list[jax.Array], Z: list[jax.Array], n_topics, prior):
     for x, z in zip(X, Z):
         if len(z):
             n0 = n0.at[z[0]].add(1)
-        for _x, _z in zip(x, z):
     N_k = jax.nn.one_hot(flat_Z, n_topics).sum(axis=0)
     cov_chol = []
     lam_k = []
