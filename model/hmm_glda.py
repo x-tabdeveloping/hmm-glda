@@ -101,7 +101,7 @@ class HMM_GLDA(LateModel):
         init_method: Literal["random", "kmeans"] = "kmeans",
         inference_algorithm: Literal[
             "collapsed_gibbs", "blocked_gibbs"
-        ] = "collapsed_gibbs",
+        ] = "blocked_gibbs",
         vectorizer: Optional[CountVectorizer] = None,
         random_state: Optional[int] = None,
         n_iter: int = 25,
